@@ -1,0 +1,62 @@
+trigger: none
+pr: none
+
+parameters:
+  - name: imageTag
+    displayName: Image tag to deploy (CI build ID)
+    type: string
+  - name: environment
+    displayName: Target environment
+    type: string
+    default: dev
+    values:
+      - dev
+      - prod
+
+variables:
+  acrName: quickcartacreas2026
+  aksRg: rg-aks-lab
+  aksName: aks-quickcart
+  namespace: quickcart-${{ parameters.environment }}
+
+pool:
+  vmImage: ubuntu-latest
+
+stages:
+  - stage: Deploy
+    displayName: Deploy ${{ parameters.imageTag }} to ${{ parameters.environment }}
+    jobs:
+      - deployment: DeployToAKS
+        environment: aks-${{ parameters.environment }}
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self          # deployment jobs don't check out code automatically
+
+                - task: AzureCLI@2
+                  displayName: kubectl apply
+                  inputs:
+                    azureSubscription: sc-quickcart
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      set -e
+                      IMAGE=$(acrName).azurecr.io/quickcart-web:${{ parameters.imageTag }}
+                      echo "Deploying $IMAGE to namespace $(namespace)"
+
+                      # 1. Make sure the image exists before touching the cluster
+                      az acr repository show --name $(acrName) --image quickcart-web:${{ parameters.imageTag }} > /dev/null
+
+                      # 2. Connect to AKS
+                      az aks get-credentials -g $(aksRg) -n $(aksName) --overwrite-existing
+                      kubelogin convert-kubeconfig -l azurecli || true   # needed only for Entra-ID-enabled clusters
+
+                      # 3. Deploy
+                      kubectl create namespace $(namespace) --dry-run=client -o yaml | kubectl apply -f -
+                      sed "s|IMAGE_PLACEHOLDER|$IMAGE|" k8s/deployment.yaml | kubectl apply -n $(namespace) -f -   # Deployment (with the chosen image tag)
+                      kubectl apply -n $(namespace) -f k8s/service.yaml                                         # Service (public IP)
+
+                      # 4. Wait for the rollout — fail the pipeline if pods don't become Ready
+                      kubectl rollout status deployment/quickcart-web -n $(namespace) --timeout=180s
+                      kubectl get pods,svc -n $(namespace) -o wide

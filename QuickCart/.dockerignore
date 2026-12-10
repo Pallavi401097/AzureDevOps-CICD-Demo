@@ -1,0 +1,13 @@
+
+# Ignore everything
+*
+
+# Allow required application files
+!app.py
+!requirements.txt
+!Dockerfile
+
+# Allow Python dependencies
+!wheelhouse/
+!wheelhouse/**
+

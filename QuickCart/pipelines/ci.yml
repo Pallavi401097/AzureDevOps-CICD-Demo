@@ -1,0 +1,152 @@
+
+# QuickCart CI: Test → Build Docker Image → Push to ACR
+
+trigger: none
+pr: none
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  acrName: quickcartacreas2026
+  imageRepo: quickcart-web
+  imageTag: $(Build.BuildId)
+
+stages:
+
+  # ==========================================
+  # STAGE 1: TEST
+  # ==========================================
+  - stage: Test
+    displayName: Unit Tests
+
+    jobs:
+      - job: Test
+        displayName: Run Python Unit Tests
+
+        steps:
+          - checkout: self
+
+          - task: UsePythonVersion@0
+            displayName: Select Python 3.12
+            inputs:
+              versionSpec: '3.12'
+
+          - task: PipAuthenticate@1
+            displayName: Authenticate Azure Artifacts Feed
+            inputs:
+              artifactFeeds: 'QuickCart/quickcart-python'
+
+          - script: |
+              set -e
+
+              python -m pip install \
+                -r requirements.txt \
+                -r requirements-dev.txt
+
+              python -m pytest tests \
+                --junitxml=test-results.xml
+            displayName: Install Dependencies and Run Tests
+
+          - task: PublishTestResults@2
+            displayName: Publish Unit Test Results
+            condition: succeededOrFailed()
+            inputs:
+              testResultsFiles: 'test-results.xml'
+              testRunTitle: 'QuickCart Unit Tests'
+              failTaskOnFailedTests: true
+
+  # ==========================================
+  # STAGE 2: BUILD AND PUSH
+  # ==========================================
+  - stage: BuildPush
+    displayName: Build and Push Docker Image
+    dependsOn: Test
+    condition: succeeded()
+
+    jobs:
+      - job: BuildAndPush
+        displayName: Build Docker Image and Push to ACR
+
+        steps:
+          - checkout: self
+
+          - task: UsePythonVersion@0
+            displayName: Select Python 3.12
+            inputs:
+              versionSpec: '3.12'
+
+          - task: PipAuthenticate@1
+            displayName: Authenticate Azure Artifacts Feed
+            inputs:
+              artifactFeeds: 'QuickCart/quickcart-python'
+
+          # Download dependencies into wheelhouse
+          - script: |
+              set -e
+
+              cd "$(Build.SourcesDirectory)"
+
+              mkdir -p wheelhouse
+
+              python -m pip download \
+                --dest "$(Build.SourcesDirectory)/wheelhouse" \
+                -r requirements.txt
+
+              echo "Downloaded dependencies:"
+              ls -lh wheelhouse/
+
+              if [ -z "$(ls -A wheelhouse)" ]; then
+                echo "ERROR: Wheelhouse is empty"
+                exit 1
+              fi
+            displayName: Download Python Dependencies
+
+          # Build and Push in the SAME JOB
+          - task: AzureCLI@2
+            displayName: Build and Push Image to ACR
+            inputs:
+              azureSubscription: sc-quickcart
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+
+                cd "$(Build.SourcesDirectory)"
+
+                IMAGE="$(acrName).azurecr.io/$(imageRepo):$(imageTag)"
+
+                echo "=================================="
+                echo "Checking wheelhouse"
+                echo "=================================="
+
+                ls -lh wheelhouse/
+
+                echo "=================================="
+                echo "Logging into Azure Container Registry"
+                echo "=================================="
+
+                az acr login --name $(acrName)
+
+                echo "=================================="
+                echo "Building Docker Image: $IMAGE"
+                echo "=================================="
+
+                docker build -t "$IMAGE" .
+
+                echo "=================================="
+                echo "Verifying Docker Image"
+                echo "=================================="
+
+                docker images "$IMAGE"
+
+                echo "=================================="
+                echo "Pushing Image to ACR"
+                echo "=================================="
+
+                docker push "$IMAGE"
+
+                echo "=================================="
+                echo "SUCCESS: Image pushed to ACR"
+                echo "$IMAGE"
+                echo "=================================="
